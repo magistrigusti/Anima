@@ -8,8 +8,9 @@ load_dotenv()
 
 
 DEFAULT_NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
-DEFAULT_NVIDIA_MODEL = "nvidia/nemotron-3-super-120b-a12b"
-DEFAULT_NVIDIA_FALLBACK_MODEL = "nvidia/nemotron-3-ultra-550b-a55b"
+DEFAULT_NVIDIA_MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b"
+DEFAULT_NVIDIA_FALLBACK_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+DEFAULT_NVIDIA_SECOND_FALLBACK_MODEL = "nvidia/nemotron-3.5-bolt-e4b"
 
 
 def _read_env(name: str, default: str = "") -> str:
@@ -66,6 +67,7 @@ class Settings:
     nvidia_reasoning_budget: int
     history_messages_limit: int
     anima_language: str
+    nvidia_second_fallback_model: str = DEFAULT_NVIDIA_SECOND_FALLBACK_MODEL
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -78,19 +80,22 @@ class Settings:
                 or _read_env("API_KEY_NVIDIA")
             ),
             nvidia_base_url=_read_env("NVIDIA_BASE_URL", DEFAULT_NVIDIA_BASE_URL),
-            nvidia_model=_read_env("NVIDIA_MODEL", DEFAULT_NVIDIA_MODEL),
-            nvidia_fallback_model=_read_env(
-                "NVIDIA_FALLBACK_MODEL",
-                DEFAULT_NVIDIA_FALLBACK_MODEL,
+            nvidia_model=_read_env("NVIDIA_MODEL") or DEFAULT_NVIDIA_MODEL,
+            nvidia_fallback_model=(
+                _read_env("NVIDIA_FALLBACK_MODEL") or DEFAULT_NVIDIA_FALLBACK_MODEL
             ),
             nvidia_temperature=_read_float("NVIDIA_TEMPERATURE", 1.0),
             nvidia_top_p=_read_float("NVIDIA_TOP_P", 0.95),
             nvidia_max_tokens=_read_int("NVIDIA_MAX_TOKENS", 16384),
             nvidia_timeout_seconds=_read_float("NVIDIA_TIMEOUT_SECONDS", 45.0),
-            nvidia_enable_thinking=_read_bool("NVIDIA_ENABLE_THINKING", True),
+            nvidia_enable_thinking=_read_bool("NVIDIA_ENABLE_THINKING", False),
             nvidia_reasoning_budget=_read_int("NVIDIA_REASONING_BUDGET", 16384),
             history_messages_limit=_read_int("ANIMA_HISTORY_MESSAGES_LIMIT", 10),
             anima_language=_read_env("ANIMA_LANGUAGE", "ru").lower(),
+            nvidia_second_fallback_model=(
+                _read_env("NVIDIA_SECOND_FALLBACK_MODEL")
+                or DEFAULT_NVIDIA_SECOND_FALLBACK_MODEL
+            ),
         )
 
     def validate_for_bot(self) -> None:

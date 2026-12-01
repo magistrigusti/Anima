@@ -1,9 +1,12 @@
-from dataclasses import dataclass
+import logging
 from typing import Literal, Sequence, TypedDict
 
 import httpx
 
 from config import Settings
+
+
+logger = logging.getLogger(__name__)
 
 
 ChatRole = Literal["system", "user", "assistant"]
@@ -18,39 +21,36 @@ class NvidiaClientError(Exception):
     """Ошибка обращения к NVIDIA NIM API."""
 
 
-@dataclass(frozen=True)
-class NvidiaRequestTarget:
-    label: str
-    api_key: str
-    model: str
-
-
 class NvidiaClient:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
 
     @property
     def is_configured(self) -> bool:
-        return bool(self._build_targets())
+        return bool(self._settings.nvidia_api_key or self._settings.nvidia_fallback_api_key)
 
     async def create_chat_completion(
         self,
         messages: Sequence[ChatMessage],
     ) -> str:
-        targets = self._build_targets()
-
-        if not targets:
+        if not self.is_configured:
             raise NvidiaClientError("NVIDIA_API_KEY не задан.")
 
+        models = dict.fromkeys((
+            self._settings.nvidia_model,
+            self._settings.nvidia_fallback_model,
+            self._settings.nvidia_second_fallback_model,
+        ))
         errors: list[str] = []
 
-        for target in targets:
+        for model in models:
             try:
                 return await self._send_chat_completion(
                     messages=messages,
-                    target=target,
+                    model=model,
                 )
             except NvidiaClientError as error:
+                logger.warning("Попытка NVIDIA NIM завершилась ошибкой: %s", error)
                 errors.append(str(error))
 
         raise NvidiaClientError(" | ".join(errors))
@@ -58,11 +58,12 @@ class NvidiaClient:
     async def _send_chat_completion(
         self,
         messages: Sequence[ChatMessage],
-        target: NvidiaRequestTarget,
+        model: str,
     ) -> str:
-        payload = self._build_payload(messages, target.model)
-        headers = self._build_headers(target.api_key)
+        payload = self._build_payload(messages, model)
         endpoint = self._build_endpoint()
+        fallback_key = self._settings.nvidia_fallback_api_key
+        api_key = self._settings.nvidia_api_key or fallback_key
 
         try:
             async with httpx.AsyncClient(
@@ -70,63 +71,37 @@ class NvidiaClient:
             ) as client:
                 response = await client.post(
                     endpoint,
-                    headers=headers,
+                    headers=self._build_headers(api_key),
                     json=payload,
                 )
+                if (
+                    response.status_code in {401, 403, 429}
+                    and fallback_key
+                    and fallback_key != api_key
+                ):
+                    response = await client.post(
+                        endpoint,
+                        headers=self._build_headers(fallback_key),
+                        json=payload,
+                    )
         except httpx.HTTPError as error:
-            error_text = str(error).strip() or error.__class__.__name__
-
             raise NvidiaClientError(
-                f"{target.label} {target.model}: "
-                f"NVIDIA API недоступен: {error_text}"
+                f"{model}: NVIDIA API недоступен ({type(error).__name__})."
             ) from error
 
-        if response.status_code >= 400:
+        if not response.is_success:
             raise NvidiaClientError(
-                f"{target.label} {target.model}: "
-                f"NVIDIA API вернул HTTP {response.status_code}: "
-                f"{response.text[:900]}"
+                f"{model}: NVIDIA API вернул HTTP {response.status_code}."
             )
 
-        return self._extract_answer(response.json())
-
-    def _build_targets(self) -> list[NvidiaRequestTarget]:
-        targets: list[NvidiaRequestTarget] = []
-
-        if self._settings.nvidia_api_key:
-            targets.append(
-                NvidiaRequestTarget(
-                    label="primary",
-                    api_key=self._settings.nvidia_api_key,
-                    model=self._settings.nvidia_model,
-                )
-            )
-
-        if self._settings.nvidia_fallback_api_key:
-            fallback_target = NvidiaRequestTarget(
-                label="fallback",
-                api_key=self._settings.nvidia_fallback_api_key,
-                model=self._settings.nvidia_fallback_model,
-            )
-
-            if not self._has_same_target(targets, fallback_target):
-                targets.append(fallback_target)
-
-        return targets
-
-    def _has_same_target(
-        self,
-        targets: Sequence[NvidiaRequestTarget],
-        candidate: NvidiaRequestTarget,
-    ) -> bool:
-        for target in targets:
-            if (
-                target.api_key == candidate.api_key
-                and target.model == candidate.model
-            ):
-                return True
-
-        return False
+        try:
+            data = response.json()
+        except ValueError as error:
+            raise NvidiaClientError(f"{model}: NVIDIA API вернул неверный JSON.") from error
+        try:
+            return self._extract_answer(data)
+        except NvidiaClientError as error:
+            raise NvidiaClientError(f"{model}: {error}") from error
 
     def _build_payload(
         self,
@@ -141,26 +116,17 @@ class NvidiaClient:
             "max_tokens": self._settings.nvidia_max_tokens,
         }
 
-        extra_body = self._build_extra_body()
-
-        if extra_body:
-            payload.update(extra_body)
+        if model.startswith("nvidia/nemotron-"):
+            reasoning_budget = self._settings.nvidia_reasoning_budget
+            thinking = self._settings.nvidia_enable_thinking and reasoning_budget > 0
+            payload["chat_template_kwargs"] = {"enable_thinking": thinking}
+            if thinking and model not in {
+                "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                "nvidia/nemotron-3.5-bolt-e4b",
+            }:
+                payload["reasoning_budget"] = reasoning_budget
 
         return payload
-
-    def _build_extra_body(self) -> dict[str, object]:
-        if not self._settings.nvidia_enable_thinking:
-            return {}
-
-        if self._settings.nvidia_reasoning_budget <= 0:
-            return {}
-
-        return {
-            "chat_template_kwargs": {
-                "enable_thinking": True,
-            },
-            "reasoning_budget": self._settings.nvidia_reasoning_budget,
-        }
 
     def _build_headers(self, api_key: str) -> dict[str, str]:
         return {
